@@ -50,8 +50,8 @@ step "1. The PLC runs the tank; the broker follows it - a value goes in only whe
 watchTank 15
 pause
 
-step "2. GET /ngsi-ld/v1/channels - one Channel per Modbus address, how to read it in channelInfo"
-curl -s "$CORAINE_URL/ngsi-ld/v1/channels" | python3 -c 'import sys, json
+step "2. GET /ngsi-ld/ex/v1/channels - one Channel per Modbus address, how to read it in channelInfo"
+curl -s "$CORAINE_URL/ngsi-ld/ex/v1/channels" | python3 -c 'import sys, json
 for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
   print("  %-14s -> %-9s %-7s %s" % (c["channelTarget"], c.get("entityAttribute", ""), c.get("status"), json.dumps(c.get("channelInfo", []))))'
 pause
