@@ -141,22 +141,47 @@ typedef struct ModbusWrite
 //
 #define MODBUS_POINTS_MAX  512
 
-static const BridgeBroker*  brokerP      = NULL;
-static ModbusPoint          points[MODBUS_POINTS_MAX];
-static pthread_mutex_t      mtx          = PTHREAD_MUTEX_INITIALIZER;
-static ModbusWrite*         writeHead    = NULL;
-static ModbusWrite*         writeTail    = NULL;
-static pthread_t            ioThread;
-static bool                 running      = false;
-static int                  sock         = -1;
-static uint16_t             transaction  = 0;
-static uint64_t             generations  = 0;
 
-static char                 host[256]    = "127.0.0.1";
-static int                  port         = 502;
-static int                  defaultUnit  = 1;
-static int                  defaultPoll  = 1000;
-static int                  timeoutMs    = 500;
+
+// -----------------------------------------------------------------------------
+//
+// ModbusServer - where a Bridge's device is, and the defaults of its Channels
+//
+typedef struct ModbusServer
+{
+  char  host[256];
+  int   port;
+  int   unit;                                         // a Channel's unit when its address names none
+  int   pollMs;                                       // a Channel's poll when its channelInfo names none
+  int   timeoutMs;
+} ModbusServer;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// ModbusConn - one Bridge: one Modbus server, its Channels, its write queue and its I/O thread
+//
+// The plugin's own Bridge (alias modbus, the configuration file's) is fileConn; each Bridge made over the broker's
+// API (bridgeAdd, bridge ABI 17) one of its own, calloc'ed, its alias what the broker gave it.
+//
+typedef struct ModbusConn
+{
+  char*            alias;                             // what sampleIn is told, and the log lines' name
+  ModbusServer     server;
+  ModbusPoint      points[MODBUS_POINTS_MAX];
+  pthread_mutex_t  mtx;
+  ModbusWrite*     writeHead;
+  ModbusWrite*     writeTail;
+  pthread_t        ioThread;
+  volatile bool    running;
+  int              sock;
+  uint16_t         transaction;
+  uint64_t         generations;
+} ModbusConn;
+
+static const BridgeBroker*  brokerP  = NULL;
+static ModbusConn           fileConn = { .alias = "modbus", .server = { "127.0.0.1", 502, 1, 1000, 500 }, .mtx = PTHREAD_MUTEX_INITIALIZER, .sock = -1 };
 
 
 
@@ -226,12 +251,12 @@ static bool typeFromName(const char* name, int nameLen, ModbusType* typeP, int* 
 // identity. How to read it comes in channelInfo (pointInfo). The address is 0-based, or the 1-based
 // 1xxxx/3xxxx/4xxxx form of the device manuals, recognised by its range.
 //
-static bool pointParse(const char* endpoint, ModbusPoint* pP)
+static bool pointParse(const ModbusServer* sP, const char* endpoint, ModbusPoint* pP)
 {
   memset(pP, 0, sizeof(*pP));
   pP->scale    = 1;
-  pP->unit     = defaultUnit;
-  pP->pollMs   = defaultPoll;
+  pP->unit     = sP->unit;
+  pP->pollMs   = sP->pollMs;
   strcpy(pP->order, "ABCD");
 
   const char* p = endpoint;
@@ -539,9 +564,9 @@ static bool encode(double v, ModbusType type, uint8_t* b)
 //
 // connectServer - (re)connect, with send and receive timeouts; false if the server is not there
 //
-static bool connectServer(void)
+static bool connectServer(ModbusConn* cnP)
 {
-  if (sock >= 0)
+  if (cnP->sock >= 0)
     return true;
 
   char             portString[16];
@@ -551,9 +576,9 @@ static bool connectServer(void)
   memset(&hints, 0, sizeof(hints));
   hints.ai_family   = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  snprintf(portString, sizeof(portString), "%d", port);
+  snprintf(portString, sizeof(portString), "%d", cnP->server.port);
 
-  if (getaddrinfo(host, portString, &hints, &resP) != 0)
+  if (getaddrinfo(cnP->server.host, portString, &hints, &resP) != 0)
     return false;
 
   for (struct addrinfo* aP = resP; aP != NULL; aP = aP->ai_next)
@@ -562,7 +587,7 @@ static bool connectServer(void)
     if (fd < 0)
       continue;
 
-    struct timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    struct timeval tv = { cnP->server.timeoutMs / 1000, (cnP->server.timeoutMs % 1000) * 1000 };
     int            one = 1;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -570,14 +595,14 @@ static bool connectServer(void)
 
     if (connect(fd, aP->ai_addr, aP->ai_addrlen) == 0)
     {
-      sock = fd;
+      cnP->sock = fd;
       break;
     }
     close(fd);
   }
 
   freeaddrinfo(resP);
-  return sock >= 0;
+  return cnP->sock >= 0;
 }
 
 
@@ -586,11 +611,11 @@ static bool connectServer(void)
 //
 // disconnect -
 //
-static void disconnect(void)
+static void disconnect(ModbusConn* cnP)
 {
-  if (sock >= 0)
-    close(sock);
-  sock = -1;
+  if (cnP->sock >= 0)
+    close(cnP->sock);
+  cnP->sock = -1;
 }
 
 
@@ -599,13 +624,13 @@ static void disconnect(void)
 //
 // recvAll - exactly n bytes, or false (timeout, closed)
 //
-static bool recvAll(uint8_t* buf, int n)
+static bool recvAll(ModbusConn* cnP, uint8_t* buf, int n)
 {
   int got = 0;
 
   while (got < n)
   {
-    int r = recv(sock, buf + got, n - got, 0);
+    int r = recv(cnP->sock, buf + got, n - got, 0);
     if (r <= 0)
       return false;
     got += r;
@@ -624,7 +649,7 @@ static bool recvAll(uint8_t* buf, int n)
 // connection is dropped - a Modbus TCP stream that lost its framing cannot be trusted again - and
 // the next request reconnects.
 //
-static const char* transact(int unit, const uint8_t* pdu, int pduLen, uint8_t* resp, int* respLenP)
+static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int pduLen, uint8_t* resp, int* respLenP)
 {
   static const char* exceptionName[] =
   {
@@ -633,11 +658,11 @@ static const char* transact(int unit, const uint8_t* pdu, int pduLen, uint8_t* r
     "gatewayPathUnavailable", "gatewayTargetFailed"
   };
 
-  if (connectServer() == false)
+  if (connectServer(cnP) == false)
     return "unreachable";
 
   uint8_t  frame[7 + 260];
-  uint16_t tid = ++transaction;
+  uint16_t tid = ++cnP->transaction;
 
   frame[0] = tid >> 8;
   frame[1] = tid & 0xFF;
@@ -648,29 +673,29 @@ static const char* transact(int unit, const uint8_t* pdu, int pduLen, uint8_t* r
   frame[6] = (uint8_t) unit;
   memcpy(&frame[7], pdu, pduLen);
 
-  if (send(sock, frame, 7 + pduLen, MSG_NOSIGNAL) != 7 + pduLen)
+  if (send(cnP->sock, frame, 7 + pduLen, MSG_NOSIGNAL) != 7 + pduLen)
   {
-    disconnect();
+    disconnect(cnP);
     return "unreachable";
   }
 
   uint8_t header[7];
-  if (recvAll(header, 7) == false)
+  if (recvAll(cnP, header, 7) == false)
   {
-    disconnect();
+    disconnect(cnP);
     return "timeout";
   }
 
   int len = (header[4] << 8) | header[5];
   if ((((header[0] << 8) | header[1]) != tid) || (len < 2) || (len > 254))
   {
-    disconnect();
+    disconnect(cnP);
     return "badResponse";
   }
 
-  if (recvAll(resp, len - 1) == false)
+  if (recvAll(cnP, resp, len - 1) == false)
   {
-    disconnect();
+    disconnect(cnP);
     return "timeout";
   }
 
@@ -681,7 +706,7 @@ static const char* transact(int unit, const uint8_t* pdu, int pduLen, uint8_t* r
 
   if (resp[0] != pdu[0])
   {
-    disconnect();
+    disconnect(cnP);
     return "badResponse";
   }
 
@@ -694,7 +719,7 @@ static const char* transact(int unit, const uint8_t* pdu, int pduLen, uint8_t* r
 //
 // pointRead - poll one point: "ok" and the value as JSON, or the reason it could not be read
 //
-static const char* pointRead(ModbusPoint* pP, double* valueP, char* json, int jsonSize)
+static const char* pointRead(ModbusConn* cnP, ModbusPoint* pP, double* valueP, char* json, int jsonSize)
 {
   static const uint8_t readFc[] = { 1, 2, 3, 4 };    // by ModbusTable
   uint8_t              pdu[5];
@@ -708,7 +733,7 @@ static const char* pointRead(ModbusPoint* pP, double* valueP, char* json, int js
   pdu[3] = count >> 8;
   pdu[4] = count & 0xFF;
 
-  const char* status = transact(pP->unit, pdu, 5, resp, &respLen);
+  const char* status = transact(cnP, pP->unit, pdu, 5, resp, &respLen);
   if (strcmp(status, "ok") != 0)
     return status;
 
@@ -769,7 +794,7 @@ typedef struct Upcall
 // is said once, when the status changes - as meta (modbusStatus) on the last known value, which is
 // still the best thing anybody has. Back to "ok", the value that came back says so in the same way.
 //
-static void report(ModbusPoint* pP, const char* status, double value, const char* json, Upcall* upP)
+static void report(ModbusConn* cnP, ModbusPoint* pP, const char* status, double value, const char* json, Upcall* upP)
 {
   bool ok            = (strcmp(status, "ok") == 0);
   bool statusChanged = (pP->status == NULL) ? (ok == false) : (strcmp(pP->status, status) != 0);
@@ -807,7 +832,7 @@ static void report(ModbusPoint* pP, const char* status, double value, const char
     return;
 
   pP->status = status;
-  COR_W("modbus: %s: %s", pP->endpoint, status);
+  COR_W("modbus '%s': %s: %s", cnP->alias, pP->endpoint, status);
 
   if ((pP->reported == true) && (metaPossible == true))
   {
@@ -823,15 +848,15 @@ static void report(ModbusPoint* pP, const char* status, double value, const char
 //
 // upcall - what report() decided, now that the lock is released
 //
-static void upcall(const Upcall* upP)
+static void upcall(ModbusConn* cnP, const Upcall* upP)
 {
   if (upP->send == false)
     return;
 
   if (upP->meta[0] != 0)
-    brokerP->sampleMetaIn("modbus", upP->endpoint, upP->json, upP->meta, nowNs());
+    brokerP->sampleMetaIn(cnP->alias, upP->endpoint, upP->json, upP->meta, nowNs());
   else
-    brokerP->sampleIn("modbus", upP->endpoint, upP->json, nowNs());
+    brokerP->sampleIn(cnP->alias, upP->endpoint, upP->json, nowNs());
 }
 
 
@@ -842,34 +867,34 @@ static void upcall(const Upcall* upP)
 //
 static void* ioLoop(void* vP)
 {
-  (void) vP;
+  ModbusConn* cnP = (ModbusConn*) vP;
 
-  while (running == true)
+  while (cnP->running == true)
   {
     //
     // Writes - the client is waiting for its value to reach the device, a poll can wait
     //
     while (true)
     {
-      pthread_mutex_lock(&mtx);
-      ModbusWrite* wP = writeHead;
+      pthread_mutex_lock(&cnP->mtx);
+      ModbusWrite* wP = cnP->writeHead;
       if (wP != NULL)
       {
-        writeHead = wP->next;
-        if (writeHead == NULL)
-          writeTail = NULL;
+        cnP->writeHead = wP->next;
+        if (cnP->writeHead == NULL)
+          cnP->writeTail = NULL;
       }
-      pthread_mutex_unlock(&mtx);
+      pthread_mutex_unlock(&cnP->mtx);
 
       if (wP == NULL)
         break;
 
       uint8_t     resp[260];
       int         respLen = 0;
-      const char* status  = transact(wP->unit, wP->pdu, wP->pduLen, resp, &respLen);
+      const char* status  = transact(cnP, wP->unit, wP->pdu, wP->pduLen, resp, &respLen);
 
       if (strcmp(status, "ok") != 0)
-        COR_W("modbus: write to %s: %s", wP->endpoint, status);
+        COR_W("modbus '%s': write to %s: %s", cnP->alias, wP->endpoint, status);
 
       free(wP->endpoint);
       free(wP);
@@ -884,33 +909,33 @@ static void* ioLoop(void* vP)
 
     for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
     {
-      pthread_mutex_lock(&mtx);
-      bool due = points[ix].inUse && (points[ix].pollMs > 0) && (points[ix].dueMs <= now);
+      pthread_mutex_lock(&cnP->mtx);
+      bool due = cnP->points[ix].inUse && (cnP->points[ix].pollMs > 0) && (cnP->points[ix].dueMs <= now);
       ModbusPoint point;
       if (due)
-        point = points[ix];
-      pthread_mutex_unlock(&mtx);
+        point = cnP->points[ix];
+      pthread_mutex_unlock(&cnP->mtx);
 
       if (due == false)
         continue;
 
       double      value = 0;
       char        json[64];
-      const char* status = pointRead(&point, &value, json, sizeof(json));
+      const char* status = pointRead(cnP, &point, &value, json, sizeof(json));
 
       Upcall up = { .send = false };
 
-      pthread_mutex_lock(&mtx);
-      if (points[ix].inUse && (points[ix].generation == point.generation))   // not deleted (or replaced) meanwhile
+      pthread_mutex_lock(&cnP->mtx);
+      if (cnP->points[ix].inUse && (cnP->points[ix].generation == point.generation))   // not deleted (or replaced) meanwhile
       {
-        report(&points[ix], status, value, json, &up);
-        points[ix].dueMs = nowMs() + points[ix].pollMs;
-        if (points[ix].dueMs < nextDue)
-          nextDue = points[ix].dueMs;
+        report(cnP, &cnP->points[ix], status, value, json, &up);
+        cnP->points[ix].dueMs = nowMs() + cnP->points[ix].pollMs;
+        if (cnP->points[ix].dueMs < nextDue)
+          nextDue = cnP->points[ix].dueMs;
       }
-      pthread_mutex_unlock(&mtx);
+      pthread_mutex_unlock(&cnP->mtx);
 
-      upcall(&up);
+      upcall(cnP, &up);
     }
 
     int64_t sleepMs = nextDue - nowMs();
@@ -923,7 +948,7 @@ static void* ioLoop(void* vP)
     }
   }
 
-  disconnect();
+  disconnect(cnP);
   return NULL;
 }
 
@@ -931,7 +956,63 @@ static void* ioLoop(void* vP)
 
 // -----------------------------------------------------------------------------
 //
-// configRead - the plugin's part of the Bridge configuration ("server")
+// serverParse - a Bridge's "server" ({ host, port, unit, pollMs, timeoutMs }) into *sP, which holds the defaults
+//
+// strict (bridgeOptions, over the API): a member of the wrong type or range, or one that is not a member, is false
+// and why - the client is told at once. Not strict (the configuration file): such a member is said in the log and
+// left out, the rest taken - a file is read at start, and a broker refusing to start over a typo is worse.
+//
+static bool serverParse(CorNode* serverP, ModbusServer* sP, bool strict, char* why, int whySize)
+{
+  for (CorNode* nP = serverP->value.head; nP != NULL; nP = nP->next)
+  {
+    const char* name    = nP->name;
+    const char* problem = NULL;
+    int         min     = 1;
+    int         max     = 3600 * 1000;
+    int*        intP    = NULL;
+
+    if (strcmp(name, "host") == 0)
+    {
+      if ((nP->type != CorString) || (nP->value.s[0] == 0) || (strlen(nP->value.s) >= sizeof(sP->host)))
+        problem = "a host name or address";
+      else
+        snprintf(sP->host, sizeof(sP->host), "%s", nP->value.s);
+    }
+    else if (strcmp(name, "port")      == 0) { intP = &sP->port;      max = 65535; }
+    else if (strcmp(name, "unit")      == 0) { intP = &sP->unit;      min = 0; max = 255; }
+    else if (strcmp(name, "pollMs")    == 0)   intP = &sP->pollMs;
+    else if (strcmp(name, "timeoutMs") == 0)   intP = &sP->timeoutMs;
+    else
+      problem = "not a member (host, port, unit, pollMs, timeoutMs)";
+
+    if (intP != NULL)
+    {
+      if ((nP->type != CorInt) || (nP->value.i < min) || (nP->value.i > max))
+        problem = (max == 65535) ? "an integer 1-65535" : (max == 255) ? "an integer 0-255" : "an integer of milliseconds, 1 or more";
+      else
+        *intP = (int) nP->value.i;
+    }
+
+    if (problem == NULL)
+      continue;
+
+    snprintf(why, whySize, "server.%s: %s", name, problem);
+
+    if (strict == true)
+      return false;
+
+    COR_E("modbus: the bridge configuration's %s - left out", why);
+  }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// configRead - the plugin's own Bridge's part of the configuration file ("modbus.server")
 //
 static void configRead(const char* configFile)
 {
@@ -970,6 +1051,7 @@ static void configRead(const char* configFile)
   CorAlloc ka;
   CorJson  cj;
   char     buf[16 * 1024];
+  char     why[256];
 
   corAllocBufferInit(&ka, buf, sizeof(buf), 16 * 1024, NULL, "modbus");
   corJsonCreate(&cj, &ka);
@@ -978,19 +1060,65 @@ static void configRead(const char* configFile)
   CorNode* bridgeP = (rootP != NULL) ? corTreeLookup(rootP, "modbus") : NULL;
   CorNode* serverP = (bridgeP != NULL) ? corTreeLookup(bridgeP, "server") : NULL;
 
-  if (serverP != NULL)
-  {
-    CorNode* nP;
-
-    if (((nP = corTreeLookup(serverP, "host"))      != NULL) && (nP->type == CorString)) snprintf(host, sizeof(host), "%s", nP->value.s);
-    if (((nP = corTreeLookup(serverP, "port"))      != NULL) && (nP->type == CorInt))    port        = (int) nP->value.i;
-    if (((nP = corTreeLookup(serverP, "unit"))      != NULL) && (nP->type == CorInt))    defaultUnit = (int) nP->value.i;
-    if (((nP = corTreeLookup(serverP, "pollMs"))    != NULL) && (nP->type == CorInt))    defaultPoll = (int) nP->value.i;
-    if (((nP = corTreeLookup(serverP, "timeoutMs")) != NULL) && (nP->type == CorInt))    timeoutMs   = (int) nP->value.i;
-  }
+  if ((serverP != NULL) && (serverP->type == CorObject))
+    serverParse(serverP, &fileConn.server, false, why, sizeof(why));
 
   corAllocBufferReset(&ka, false);
   free(text);                                         // after the tree: its strings point into it
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// connStart - a Bridge's I/O thread up
+//
+static int connStart(ModbusConn* cnP, char* why, int whySize)
+{
+  cnP->running = true;
+
+  if (pthread_create(&cnP->ioThread, NULL, ioLoop, cnP) != 0)
+  {
+    cnP->running = false;
+    snprintf(why, whySize, "cannot start the I/O thread");
+    return BRIDGE_ERR;
+  }
+
+  COR_V("modbus '%s': server %s:%d, unit %d, poll %d ms, timeout %d ms", cnP->alias,
+        cnP->server.host, cnP->server.port, cnP->server.unit, cnP->server.pollMs, cnP->server.timeoutMs);
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// connStop - a Bridge's I/O thread down (it closes the socket), its Channels and queued writes dropped
+//
+static void connStop(ModbusConn* cnP)
+{
+  if (cnP->running == true)
+  {
+    cnP->running = false;
+    pthread_join(cnP->ioThread, NULL);
+  }
+
+  pthread_mutex_lock(&cnP->mtx);
+  for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
+  {
+    if (cnP->points[ix].inUse)
+      free(cnP->points[ix].endpoint);
+    cnP->points[ix].inUse = false;
+  }
+  while (cnP->writeHead != NULL)
+  {
+    ModbusWrite* wP = cnP->writeHead;
+    cnP->writeHead = wP->next;
+    free(wP->endpoint);
+    free(wP);
+  }
+  cnP->writeTail = NULL;
+  pthread_mutex_unlock(&cnP->mtx);
 }
 
 
@@ -1001,18 +1129,17 @@ static void configRead(const char* configFile)
 //
 static int modbusInit(const char* configFile, const BridgeBroker* _brokerP)
 {
+  char why[128];
+
   brokerP = _brokerP;
   configRead(configFile);
 
-  running = true;
-  if (pthread_create(&ioThread, NULL, ioLoop, NULL) != 0)
+  if (connStart(&fileConn, why, sizeof(why)) != BRIDGE_OK)
   {
-    running = false;
-    COR_E("modbus: cannot start the I/O thread");
+    COR_E("modbus: %s", why);
     return BRIDGE_ERR;
   }
 
-  COR_V("modbus: server %s:%d, unit %d, poll %d ms, timeout %d ms", host, port, defaultUnit, defaultPoll, timeoutMs);
   return BRIDGE_OK;
 }
 
@@ -1020,91 +1147,72 @@ static int modbusInit(const char* configFile, const BridgeBroker* _brokerP)
 
 // -----------------------------------------------------------------------------
 //
-// modbusClose -
+// modbusClose - the broker has taken every Bridge made over its API down already (bridgeDel)
 //
 static void modbusClose(void)
 {
-  if (running == true)
-  {
-    running = false;
-    pthread_join(ioThread, NULL);
-  }
-
-  pthread_mutex_lock(&mtx);
-  for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
-  {
-    if (points[ix].inUse)
-      free(points[ix].endpoint);
-    points[ix].inUse = false;
-  }
-  while (writeHead != NULL)
-  {
-    ModbusWrite* wP = writeHead;
-    writeHead = wP->next;
-    free(wP->endpoint);
-    free(wP);
-  }
-  writeTail = NULL;
-  pthread_mutex_unlock(&mtx);
+  connStop(&fileConn);
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// modbusChannelAddInfo - a Channel: its endpoint (the address) and its channelInfo (how to read it)
+// connChannelAdd - a Channel: its endpoint (the address) and its channelInfo (how to read it)
 //
-static int modbusChannelAddInfo(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
+static int connChannelAdd(ModbusConn* cnP, const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
 {
   if (kind != BridgeChannelTopic)
     return BRIDGE_UNSUPPORTED;                          // a read-on-demand Service is v2 (doc § 3.5)
 
   ModbusPoint point;
-  if (pointParse(endpoint, &point) == false)
+  if (pointParse(&cnP->server, endpoint, &point) == false)
   {
-    COR_E("modbus: '%s' is not a Modbus address ([unit/<n>/]coil|discrete|holding|input/<address>) - how to read it goes in channelInfo", endpoint);
+    COR_E("modbus '%s': '%s' is not a Modbus address ([unit/<n>/]coil|discrete|holding|input/<address>) - how to read it goes in channelInfo", cnP->alias, endpoint);
     return BRIDGE_BAD_INPUT;
   }
 
   const char* why = "the channelInfo";
   if (pointInfo(info, &point, &why) == false)
   {
-    COR_E("modbus: '%s': %s in its channelInfo does not fit (keys: type, order, scale, offset, poll, deadband)", endpoint, why);
+    COR_E("modbus '%s': '%s': %s in its channelInfo does not fit (keys: type, order, scale, offset, poll, deadband)", cnP->alias, endpoint, why);
     return BRIDGE_BAD_INPUT;
   }
 
   point.endpoint = strdup(endpoint);
+  if (point.endpoint == NULL)
+    return BRIDGE_ERR;
 
   if (direction == BridgeDirectionOut)
     point.pollMs = 0;
 
-  pthread_mutex_lock(&mtx);
+  pthread_mutex_lock(&cnP->mtx);
   int free_ = -1;
   for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
   {
-    if (points[ix].inUse && (strcmp(points[ix].endpoint, endpoint) == 0))
+    if (cnP->points[ix].inUse && (strcmp(cnP->points[ix].endpoint, endpoint) == 0))
     {
-      pthread_mutex_unlock(&mtx);
+      pthread_mutex_unlock(&cnP->mtx);
       free(point.endpoint);
       return BRIDGE_OK;                                // already carried
     }
-    if ((free_ == -1) && (points[ix].inUse == false))
+    if ((free_ == -1) && (cnP->points[ix].inUse == false))
       free_ = ix;
   }
 
   if (free_ == -1)
   {
-    pthread_mutex_unlock(&mtx);
+    pthread_mutex_unlock(&cnP->mtx);
     free(point.endpoint);
-    COR_E("modbus: more than %d endpoints", MODBUS_POINTS_MAX);
+    COR_E("modbus '%s': more than %d endpoints", cnP->alias, MODBUS_POINTS_MAX);
     return BRIDGE_ERR;
   }
 
   point.inUse      = true;
   point.dueMs      = nowMs();
-  point.generation = ++generations;
-  points[free_] = point;
-  pthread_mutex_unlock(&mtx);
+  point.generation = ++cnP->generations;
+  cnP->points[free_] = point;
+  pthread_mutex_unlock(&cnP->mtx);
 
   return BRIDGE_OK;
 }
@@ -1113,33 +1221,22 @@ static int modbusChannelAddInfo(const char* endpoint, BridgeChannelKind kind, Br
 
 // -----------------------------------------------------------------------------
 //
-// modbusChannelAdd - a Channel with no channelInfo (a host from before ABI 9)
+// connChannelDel -
 //
-static int modbusChannelAdd(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction)
+static int connChannelDel(ModbusConn* cnP, const char* endpoint)
 {
-  return modbusChannelAddInfo(endpoint, kind, direction, NULL);
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// modbusChannelDel -
-//
-static int modbusChannelDel(const char* endpoint)
-{
-  pthread_mutex_lock(&mtx);
+  pthread_mutex_lock(&cnP->mtx);
   for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
   {
-    if (points[ix].inUse && (strcmp(points[ix].endpoint, endpoint) == 0))
+    if (cnP->points[ix].inUse && (strcmp(cnP->points[ix].endpoint, endpoint) == 0))
     {
-      free(points[ix].endpoint);
-      points[ix].inUse = false;
-      pthread_mutex_unlock(&mtx);
+      free(cnP->points[ix].endpoint);
+      cnP->points[ix].inUse = false;
+      pthread_mutex_unlock(&cnP->mtx);
       return BRIDGE_OK;
     }
   }
-  pthread_mutex_unlock(&mtx);
+  pthread_mutex_unlock(&cnP->mtx);
   return BRIDGE_NOT_FOUND;
 }
 
@@ -1147,27 +1244,27 @@ static int modbusChannelDel(const char* endpoint)
 
 // -----------------------------------------------------------------------------
 //
-// modbusPublish - an attribute was written: queue the write to the device
+// connPublish - an attribute was written: queue the write to the device
 //
 // The JSON is the attribute's value: true/false for a coil, a number for a holding register (the
 // inverse of the read: (value - offset) / scale, then the type and the word order). Anything else -
 // or a read-only table - is BRIDGE_BAD_INPUT, which the broker answers at once.
 //
-static int modbusPublish(const char* endpoint, const char* json)
+static int connPublish(ModbusConn* cnP, const char* endpoint, const char* json)
 {
-  pthread_mutex_lock(&mtx);
+  pthread_mutex_lock(&cnP->mtx);
   ModbusPoint point;
   bool        found = false;
   for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
   {
-    if (points[ix].inUse && (strcmp(points[ix].endpoint, endpoint) == 0))
+    if (cnP->points[ix].inUse && (strcmp(cnP->points[ix].endpoint, endpoint) == 0))
     {
-      point = points[ix];
+      point = cnP->points[ix];
       found = true;
       break;
     }
   }
-  pthread_mutex_unlock(&mtx);
+  pthread_mutex_unlock(&cnP->mtx);
 
   if (found == false)
     return BRIDGE_NOT_FOUND;
@@ -1237,17 +1334,205 @@ static int modbusPublish(const char* endpoint, const char* json)
   }
 
   wP->endpoint = strdup(endpoint);
+  if (wP->endpoint == NULL)
+  {
+    free(wP);
+    return BRIDGE_ERR;
+  }
 
-  pthread_mutex_lock(&mtx);
-  if (writeTail != NULL)
-    writeTail->next = wP;
+  pthread_mutex_lock(&cnP->mtx);
+  if (cnP->writeTail != NULL)
+    cnP->writeTail->next = wP;
   else
-    writeHead = wP;
-  writeTail = wP;
-  pthread_mutex_unlock(&mtx);
+    cnP->writeHead = wP;
+  cnP->writeTail = wP;
+  pthread_mutex_unlock(&cnP->mtx);
 
   return BRIDGE_OK;
 }
+
+
+
+// -----------------------------------------------------------------------------
+//
+// The plugin's own Bridge's slots
+//
+static int modbusChannelAddInfo(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
+{
+  return connChannelAdd(&fileConn, endpoint, kind, direction, info);
+}
+
+static int modbusChannelAdd(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction)
+{
+  return connChannelAdd(&fileConn, endpoint, kind, direction, NULL);   // a host from before ABI 9: no channelInfo
+}
+
+static int modbusChannelDel(const char* endpoint)
+{
+  return connChannelDel(&fileConn, endpoint);
+}
+
+static int modbusPublish(const char* endpoint, const char* json)
+{
+  return connPublish(&fileConn, endpoint, json);
+}
+
+
+
+#if BRIDGE_ABI_VERSION >= 17
+// -----------------------------------------------------------------------------
+//
+// optionsServer - a Bridge's bridgeOptions (bridgeAdd, bridgeUpdate) into *sP: { "server": { "host", ... } } as the
+// file's "modbus.server", strictly. A Bridge over the API is a device of its own: server.host is mandatory
+//
+static bool optionsServer(const char* configJson, ModbusServer* sP, char* why, int whySize)
+{
+  char* text = strdup(configJson);
+
+  if (text == NULL)
+  {
+    snprintf(why, whySize, "out of memory");
+    return false;
+  }
+
+  CorAlloc ka;
+  CorJson  cj;
+  char     buf[8 * 1024];
+  bool     ok = false;
+
+  corAllocBufferInit(&ka, buf, sizeof(buf), 8 * 1024, NULL, "modbus bridgeOptions");
+  corJsonCreate(&cj, &ka);
+
+  CorNode* rootP   = corJsonParse(&cj, text);
+  CorNode* serverP = ((rootP != NULL) && (rootP->type == CorObject)) ? corTreeLookup(rootP, "server") : NULL;
+
+  *sP = (ModbusServer) { "", 502, 1, 1000, 500 };
+
+  if ((serverP == NULL) || (serverP->type != CorObject))
+    snprintf(why, whySize, "bridgeOptions.server is missing - { \"server\": { \"host\": \"10.0.0.5\", \"port\": 502 } }");
+  else if (serverParse(serverP, sP, true, why, whySize) == false)
+    ok = false;
+  else if (sP->host[0] == 0)
+    snprintf(why, whySize, "server.host is mandatory - the device's name or address");
+  else
+    ok = true;
+
+  for (CorNode* nP = ((rootP != NULL) && (rootP->type == CorObject)) ? rootP->value.head : NULL; (ok == true) && (nP != NULL); nP = nP->next)
+  {
+    if (strcmp(nP->name, "server") != 0)
+    {
+      snprintf(why, whySize, "'%s' is not a member of a modbus Bridge's bridgeOptions (server)", nP->name);
+      ok = false;
+    }
+  }
+
+  corAllocBufferReset(&ka, false);
+  free(text);
+  return ok;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// modbusBridgeAdd - a Bridge over the broker's API: a device of its own, its own connection and I/O thread
+//
+static int modbusBridgeAdd(const char* alias, const char* configJson, void** instancePP, char* errBuf, int errBufLen)
+{
+  ModbusServer server;
+
+  if (optionsServer(configJson, &server, errBuf, errBufLen) == false)
+    return BRIDGE_BAD_INPUT;
+
+  ModbusConn* cnP = calloc(1, sizeof(ModbusConn));
+
+  if ((cnP == NULL) || ((cnP->alias = strdup(alias)) == NULL))
+  {
+    if (cnP != NULL) free(cnP);
+    snprintf(errBuf, errBufLen, "out of memory");
+    return BRIDGE_ERR;
+  }
+
+  cnP->server = server;
+  cnP->sock   = -1;
+  pthread_mutex_init(&cnP->mtx, NULL);
+
+  int r = connStart(cnP, errBuf, errBufLen);
+
+  if (r != BRIDGE_OK)
+  {
+    pthread_mutex_destroy(&cnP->mtx);
+    free(cnP->alias);
+    free(cnP);
+    return r;
+  }
+
+  *instancePP = cnP;
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// modbusBridgeUpdate - new bridgeOptions: options that do not read leave the Bridge as it was; else its thread
+// stops, its Channels go (the broker hands them over again on BRIDGE_OK) and it starts on the new server
+//
+// Connecting is lazy - the first poll or write - so there is nothing to try before the swap: a device that is not
+// there is said as for the file's Bridge, as modbusStatus "unreachable" on the values.
+//
+static int modbusBridgeUpdate(void* instanceP, const char* configJson, char* errBuf, int errBufLen)
+{
+  ModbusConn*  cnP = (ModbusConn*) instanceP;
+  ModbusServer server;
+
+  if (optionsServer(configJson, &server, errBuf, errBufLen) == false)
+    return BRIDGE_BAD_INPUT;
+
+  connStop(cnP);
+  cnP->server = server;
+
+  return connStart(cnP, errBuf, errBufLen);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// modbusBridgeDel -
+//
+static void modbusBridgeDel(void* instanceP)
+{
+  ModbusConn* cnP = (ModbusConn*) instanceP;
+
+  connStop(cnP);
+  pthread_mutex_destroy(&cnP->mtx);
+  free(cnP->alias);
+  free(cnP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// A Bridge's slots - as the plugin's own Bridge's
+//
+static int modbusInstChannelAdd(void* instanceP, const char* endpoint, BridgeChannelType type, BridgeChannelKind kind, BridgeDirection direction, const char* info)
+{
+  (void) type;
+  return connChannelAdd((ModbusConn*) instanceP, endpoint, kind, direction, info);
+}
+
+static int modbusInstChannelDel(void* instanceP, const char* endpoint)
+{
+  return connChannelDel((ModbusConn*) instanceP, endpoint);
+}
+
+static int modbusInstPublish(void* instanceP, const char* endpoint, const char* json)
+{
+  return connPublish((ModbusConn*) instanceP, endpoint, json);
+}
+#endif
 
 
 
@@ -1286,5 +1571,21 @@ void bridgeRegister(BridgeDriver* driverP)
   driverP->channelDel  = modbusChannelDel;
   driverP->publish     = modbusPublish;
   driverP->versionInfo = modbusVersionInfo;
+
+#if BRIDGE_ABI_VERSION >= 17
+  //
+  // ABI 17: Bridges over the broker's API, each a device of its own
+  //
+  if (driverP->abiVersion >= 17)
+  {
+    driverP->bridgeAdd      = modbusBridgeAdd;
+    driverP->bridgeUpdate   = modbusBridgeUpdate;
+    driverP->bridgeDel      = modbusBridgeDel;
+    driverP->instChannelAdd = modbusInstChannelAdd;
+    driverP->instChannelDel = modbusInstChannelDel;
+    driverP->instPublish    = modbusInstPublish;
+  }
+#endif
+
   driverP->abiVersion  = BRIDGE_ABI_VERSION;
 }

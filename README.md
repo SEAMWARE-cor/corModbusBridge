@@ -14,7 +14,10 @@ lives in coraine as well: a bridge is tested through the broker that loads it.
 
 ## The shape of it
 
-- **One Bridge is one Modbus server** (`host:port`, default unit, poll interval).
+- **One Bridge is one Modbus server** (`host:port`, default unit, poll interval). The configuration file's
+  Bridge (alias `modbus`) is one; more devices are more Bridges, made over the broker's API (bridge ABI 17:
+  `bridgeAdd`, `bridgeUpdate`, `bridgeDel` and the `inst*` slots) - each its own connection and thread,
+  its `bridgeOptions` the file's `modbus.server` member. coraine's doc/modbus-bridge.md § 4.1.
 - **One Channel is one value in it.** The endpoint is the *address* -
   `[unit/<n>/]coil|discrete|holding|input/<address>` - and how to read it (type,
   word order, scale, poll, deadband) is the Channel's `channelInfo`, key-value
