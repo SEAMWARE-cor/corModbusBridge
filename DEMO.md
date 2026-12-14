@@ -96,7 +96,7 @@ Modbus server is also on the host's port 5020, for any Modbus client.
 |---|---|---|
 | 0 | The tank entity appears | The bridge creates the entity on the first poll, with no provisioning |
 | 1 | `level` and `pumpOn` follow the PLC | Polled registers become attribute values, sent only on a change |
-| 2 | `GET /ngsi-ld/v1/channels` | One Channel per address, with its `channelInfo` |
+| 2 | `GET /ngsi-ld/ex/v1/channels` | One Channel per address, with its `channelInfo` |
 | 3 | The sensor publishes on MQTT | An MQTT topic becomes an attribute of the same entity - two transports, one tank |
 | 4 | Two subscriptions with `q=alarm==true` | One to the HTTP listener, one to `mqtt://mosquitto:1883/plant/tank1/alarm` (TS 104 243) |
 | 5 | PATCH `setpoint` to 95 | An NGSI-LD write becomes a Modbus write; the PLC reacts, the alarm trips, and both subscribers are told - the MQTT one as the binding's `{metadata, body}` envelope |
