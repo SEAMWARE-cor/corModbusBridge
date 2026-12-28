@@ -1,0 +1,105 @@
+#
+# FILE            modbus_bridges.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bridges made over the broker's API: a connection and a thread of their own each, to the device of their bridgeOptions.
+#
+--NAME--
+Bridges over the API - created, their Channels, changed, refused, deleted
+
+--TAGS--
+modbus bridges
+
+--INIT--
+deviceStop
+brokerStop
+rm -rf "${MODBUS_TEST_DIR:?}"
+mkdir -p "$MODBUS_TEST_DIR"
+deviceStart
+deviceSet holding 7 70 80
+echo '{ "modbus": { "server": { "host": "127.0.0.1", "port": '$MODBUS_DEVICE_PORT' } } }' > $MODBUS_TEST_DIR/bridges.json
+brokerStart
+
+--RUN--
+echo "01. Bridge m2 and a Channel on it, both ways"
+echo "============================================"
+api POST ex/v1/bridges '{"id": "urn:ngsi-ld:ContextBridge:m2", "type": "ContextBridge", "plugin": "modbus",
+                          "bridgeOptions": {"server": {"host": "127.0.0.1", "port": '$MODBUS_DEVICE_PORT', "pollMs": 50}}}'
+api POST ex/v1/channels '{"id": "urn:ngsi-ld:Channel:C1", "type": "Channel", "bridgeId": "urn:ngsi-ld:ContextBridge:m2", "channelTarget": "holding/7", "channelKind": "topic",
+                          "entity": {"id": "urn:ngsi-ld:Tank:T2", "type": "Tank"}, "entityAttribute": "level"}'
+entityAwait urn:ngsi-ld:Tank:T2 level '"level": 70'
+channels
+attrPatch urn:ngsi-ld:Tank:T2 level '{"value": 71}'
+deviceAwait holding 7 '[71]'
+echo
+echo
+
+
+echo "02. What is refused: no server, a port that is not one, an unknown member"
+echo "========================================================================="
+api POST ex/v1/bridges '{"id": "urn:ngsi-ld:ContextBridge:m3", "type": "ContextBridge", "plugin": "modbus", "bridgeOptions": {}}'
+api POST ex/v1/bridges '{"id": "urn:ngsi-ld:ContextBridge:m3", "type": "ContextBridge", "plugin": "modbus", "bridgeOptions": {"server": {"host": "a", "port": 99999}}}'
+api PATCH ex/v1/bridges/urn:ngsi-ld:ContextBridge:m2 '{"bridgeOptions": {"server": {"host": "a", "baud": 9600}}}'
+echo
+echo
+
+
+echo "03. PATCH: a poll every 20 ms - the Channel is still there, and after the refused PATCH too"
+echo "==========================================================================================="
+deviceSet holding 7 72
+entityAwait urn:ngsi-ld:Tank:T2 level '"level": 72'
+api PATCH ex/v1/bridges/urn:ngsi-ld:ContextBridge:m2 '{"bridgeOptions": {"server": {"host": "127.0.0.1", "port": '$MODBUS_DEVICE_PORT', "pollMs": 20}}}'
+deviceSet holding 7 73
+entityAwait urn:ngsi-ld:Tank:T2 level '"level": 73'
+entityGet urn:ngsi-ld:Tank:T2 level keyValues
+echo
+echo
+
+
+echo "04. DELETE, while the device does not answer - the Channel is gone with it"
+echo "=========================================================================="
+deviceMode silent
+api DELETE ex/v1/bridges/urn:ngsi-ld:ContextBridge:m2
+channels
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+deviceStop
+
+--EXPECT--
+01. Bridge m2 and a Channel on it, both ways
+============================================
+201
+201
+holding/7 available samplesIn=1 samplesOut=0
+204
+holding/7: [71]
+
+
+02. What is refused: no server, a port that is not one, an unknown member
+=========================================================================
+400 bridge plugin 'modbus' would not bring 'm3' up: bridgeOptions.server is missing - { "server": { "host": "10.0.0.5", "port": 502 } }
+400 bridge plugin 'modbus' would not bring 'm3' up: server.port: an integer 1-65535
+400 bridge plugin 'modbus' would not take the new bridgeOptions of 'm2': server.baud: not a member (host, port, unit, pollMs, timeoutMs)
+
+
+03. PATCH: a poll every 20 ms - the Channel is still there, and after the refused PATCH too
+===========================================================================================
+204
+{
+  "id": "urn:ngsi-ld:Tank:T2",
+  "level": 73,
+  "type": "Tank"
+}
+
+
+04. DELETE, while the device does not answer - the Channel is gone with it
+==========================================================================
+204
+
+
