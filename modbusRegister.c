@@ -34,10 +34,11 @@
 #include <stdlib.h>                                   // malloc, free, strtol, strtod
 #include <string.h>                                   // strcmp, strdup, strncmp, strchr, memset, memcpy
 #include <strings.h>                                  // strcasecmp
+#include <limits.h>                                   // INT_MAX
 #include <stdint.h>                                   // uint8_t, uint16_t, uint32_t, uint64_t, int64_t
 #include <stdbool.h>                                  // bool
-#include <math.h>                                     // fabs
-#include <errno.h>                                    // errno
+#include <math.h>                                     // fabs, isfinite, round
+#include <errno.h>                                    // errno, EAGAIN
 #include <time.h>                                     // clock_gettime, nanosleep
 #include <unistd.h>                                   // close
 #include <netdb.h>                                    // getaddrinfo
@@ -139,7 +140,8 @@ typedef struct ModbusWrite
 //
 // Module state
 //
-#define MODBUS_POINTS_MAX  512
+#define MODBUS_POINTS_MAX     512
+#define MODBUS_ENDPOINT_SIZE  512                     // of an endpoint, with its NUL
 
 
 
@@ -174,6 +176,7 @@ typedef struct ModbusConn
   ModbusWrite*     writeHead;
   ModbusWrite*     writeTail;
   pthread_t        ioThread;
+  pthread_mutex_t  startMtx;                          // held while the Bridge changes: a new ioThread waits for it
   volatile bool    running;
   int              sock;
   uint16_t         transaction;
@@ -181,7 +184,7 @@ typedef struct ModbusConn
 } ModbusConn;
 
 static const BridgeBroker*  brokerP  = NULL;
-static ModbusConn           fileConn = { .alias = "modbus", .server = { "127.0.0.1", 502, 1, 1000, 500 }, .mtx = PTHREAD_MUTEX_INITIALIZER, .sock = -1 };
+static ModbusConn           fileConn = { .alias = "modbus", .server = { "127.0.0.1", 502, 1, 1000, 500 }, .mtx = PTHREAD_MUTEX_INITIALIZER, .startMtx = PTHREAD_MUTEX_INITIALIZER, .sock = -1 };
 
 
 
@@ -259,6 +262,9 @@ static bool pointParse(const ModbusServer* sP, const char* endpoint, ModbusPoint
   pP->pollMs   = sP->pollMs;
   strcpy(pP->order, "ABCD");
 
+  if (strlen(endpoint) >= MODBUS_ENDPOINT_SIZE)
+    return false;
+
   const char* p = endpoint;
 
   if (strncmp(p, "unit/", 5) == 0)
@@ -266,7 +272,7 @@ static bool pointParse(const ModbusServer* sP, const char* endpoint, ModbusPoint
     char* end;
     long  unit = strtol(p + 5, &end, 10);
 
-    if ((end == p + 5) || (*end != '/') || (unit < 0) || (unit > 255))
+    if ((p[5] < '0') || (p[5] > '9') || (*end != '/') || (unit > 255))
       return false;
 
     pP->unit = (int) unit;
@@ -287,7 +293,7 @@ static bool pointParse(const ModbusServer* sP, const char* endpoint, ModbusPoint
 
   char* end;
   long  address = strtol(slash + 1, &end, 10);
-  if ((end == slash + 1) || (address < 0) || (*end != 0))
+  if ((slash[1] < '0') || (slash[1] > '9') || (*end != 0))
     return false;                                      // nothing after the address - see channelInfo
 
   if      ((pP->table == MbHolding)  && (address >= 400001) && (address <= 465536)) address -= 400001;
@@ -310,26 +316,41 @@ static bool pointParse(const ModbusServer* sP, const char* endpoint, ModbusPoint
 
 // -----------------------------------------------------------------------------
 //
+// numberParse - a channelInfo value that is a number, the whole of it, and not under min
+//
+static bool numberParse(const char* s, double min, double* valueP)
+{
+  char* end;
+
+  *valueP = strtod(s, &end);
+  return (end != s) && (*end == 0) && (isfinite(*valueP) != 0) && (*valueP >= min);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // pointInfo - the Channel's channelInfo into a ModbusPoint: how to read and carry the value
 //
 // [{"key": "type", "value": "float32"}, {"key": "order", "value": "CDAB"}, {"key": "scale", "value": "0.01"},
 //  {"key": "offset", ...}, {"key": "poll", "value": "1000"}, {"key": "deadband", "value": "0.5"}]
 //
-// An unknown key, or a value that does not fit, is false - and the Channel is refused: a register read
-// with the wrong type is a wrong value, not a default.
+// An unknown key, or a value that does not fit, is BRIDGE_BAD_INPUT - and the Channel is refused: a register read
+// with the wrong type is a wrong value, not a default. BRIDGE_ERR: no memory
 //
-static bool pointInfo(const char* info, ModbusPoint* pP, const char** whyP)
+static int pointInfo(const char* info, ModbusPoint* pP, const char** whyP)
 {
   if (info == NULL)
-    return true;
+    return BRIDGE_OK;
 
   CorAlloc ka;
   CorJson  cj;
   char     buf[4096];
   char*    text = strdup(info);
+  double   poll = pP->pollMs;
 
   if (text == NULL)
-    return false;
+    return BRIDGE_ERR;
 
   corAllocBufferInit(&ka, buf, sizeof(buf), 4096, NULL, "modbus channelInfo");
   corJsonCreate(&cj, &ka);
@@ -356,10 +377,10 @@ static bool pointInfo(const char* info, ModbusPoint* pP, const char** whyP)
       ok = (valLen == 4) && ((strcmp(val, "ABCD") == 0) || (strcmp(val, "CDAB") == 0) || (strcmp(val, "BADC") == 0) || (strcmp(val, "DCBA") == 0));
       if (ok == true) strcpy(pP->order, val); else *whyP = "order";
     }
-    else if (strcmp(key, "scale") == 0)     { pP->scale    = strtod(val, NULL); ok = (pP->scale != 0); if (ok == false) *whyP = "scale"; }
-    else if (strcmp(key, "offset") == 0)    pP->offset   = strtod(val, NULL);
-    else if (strcmp(key, "poll") == 0)      { pP->pollMs   = (int) strtol(val, NULL, 10); ok = (pP->pollMs >= 0); if (ok == false) *whyP = "poll"; }
-    else if (strcmp(key, "deadband") == 0)  pP->deadband = strtod(val, NULL);
+    else if (strcmp(key, "scale")    == 0) { ok = numberParse(val, -INFINITY, &pP->scale) && (pP->scale != 0);  if (ok == false) *whyP = "scale";    }
+    else if (strcmp(key, "offset")   == 0) { ok = numberParse(val, -INFINITY, &pP->offset);                     if (ok == false) *whyP = "offset";   }
+    else if (strcmp(key, "poll")     == 0) { ok = numberParse(val, 0, &poll) && (poll <= INT_MAX);              if (ok == false) *whyP = "poll";     }
+    else if (strcmp(key, "deadband") == 0) { ok = numberParse(val, 0, &pP->deadband);                           if (ok == false) *whyP = "deadband"; }
     else
     {
       ok    = false;
@@ -373,10 +394,12 @@ static bool pointInfo(const char* info, ModbusPoint* pP, const char** whyP)
     *whyP = "the address range";
   }
 
+  pP->pollMs = (int) poll;
+
   corAllocBufferReset(&ka, false);
   free(text);
 
-  return ok;
+  return (ok == true) ? BRIDGE_OK : BRIDGE_BAD_INPUT;
 }
 
 
@@ -465,13 +488,12 @@ static void bytesToWords(const uint8_t* value, int regs, const char* order, uint
 
 // -----------------------------------------------------------------------------
 //
-// decode - the raw bytes of a value (most significant first) into a number
+// decode - the raw bytes of a register value (most significant first) into a number
 //
 static double decode(const uint8_t* b, ModbusType type)
 {
   switch (type)
   {
-  case MbBool:    return b[0] ? 1 : 0;
   case MbInt16:   return (int16_t)  ((b[0] << 8) | b[1]);
   case MbUint16:  return (uint16_t) ((b[0] << 8) | b[1]);
   case MbInt32:   return (int32_t)  (((uint32_t) b[0] << 24) | ((uint32_t) b[1] << 16) | ((uint32_t) b[2] << 8) | b[3]);
@@ -483,7 +505,7 @@ static double decode(const uint8_t* b, ModbusType type)
     memcpy(&f, &u, 4);
     return f;
   }
-  case MbFloat64:
+  default:                                            // MbFloat64
   {
     uint64_t u = 0;
     for (int ix = 0; ix < 8; ix++)
@@ -493,24 +515,23 @@ static double decode(const uint8_t* b, ModbusType type)
     return d;
   }
   }
-
-  return 0;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// encode - a number into the raw bytes of a value (most significant first); false if it does not fit
+// encode - a number into the raw bytes of a register value (most significant first); false if it does not fit
+//
+// An integer register gets the nearest integer: 21.3 with a scale of 0.1 is 212.99999999999997 here, and 213 in the device.
 //
 static bool encode(double v, ModbusType type, uint8_t* b)
 {
+  if ((type != MbFloat32) && (type != MbFloat64))
+    v = round(v);
+
   switch (type)
   {
-  case MbBool:
-    b[0] = (v != 0) ? 1 : 0;
-    return true;
-
   case MbInt16:
   case MbUint16:
   {
@@ -530,6 +551,8 @@ static bool encode(double v, ModbusType type, uint8_t* b)
     if (type == MbFloat32)
     {
       float f = (float) v;
+      if (isfinite(f) == 0)
+        return false;
       memcpy(&u, &f, 4);
     }
     else
@@ -542,9 +565,11 @@ static bool encode(double v, ModbusType type, uint8_t* b)
     return true;
   }
 
-  case MbFloat64:
+  default:                                            // MbFloat64
   {
     uint64_t u;
+    if (isfinite(v) == 0)
+      return false;
     memcpy(&u, &v, 8);
     for (int ix = 7; ix >= 0; ix--)
     {
@@ -554,8 +579,6 @@ static bool encode(double v, ModbusType type, uint8_t* b)
     return true;
   }
   }
-
-  return false;
 }
 
 
@@ -622,7 +645,7 @@ static void disconnect(ModbusConn* cnP)
 
 // -----------------------------------------------------------------------------
 //
-// recvAll - exactly n bytes, or false (timeout, closed)
+// recvAll - exactly n bytes, or false: errno is EAGAIN after a timeout, anything else if the connection is gone
 //
 static bool recvAll(ModbusConn* cnP, uint8_t* buf, int n)
 {
@@ -631,6 +654,8 @@ static bool recvAll(ModbusConn* cnP, uint8_t* buf, int n)
   while (got < n)
   {
     int r = recv(cnP->sock, buf + got, n - got, 0);
+    if (r == 0)
+      errno = ECONNRESET;
     if (r <= 0)
       return false;
     got += r;
@@ -649,6 +674,9 @@ static bool recvAll(ModbusConn* cnP, uint8_t* buf, int n)
 // connection is dropped - a Modbus TCP stream that lost its framing cannot be trusted again - and
 // the next request reconnects.
 //
+// Many devices close a connection after a time without requests, or after each answer. If the one from the last request is
+// gone, or goes before this one is answered, the request is made once more on a new one: a read, or a write of the same value
+//
 static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int pduLen, uint8_t* resp, int* respLenP)
 {
   static const char* exceptionName[] =
@@ -658,9 +686,18 @@ static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int p
     "gatewayPathUnavailable", "gatewayTargetFailed"
   };
 
-  if (connectServer(cnP) == false)
-    return "unreachable";
+  //
+  // Closed already, or bytes nobody asked for - the framing is lost
+  //
+  if (cnP->sock >= 0)
+  {
+    uint8_t b;
+    if ((recv(cnP->sock, &b, 1, MSG_PEEK | MSG_DONTWAIT) >= 0) || ((errno != EAGAIN) && (errno != EWOULDBLOCK)))
+      disconnect(cnP);
+  }
 
+  bool     old = (cnP->sock >= 0);
+  uint8_t  header[7];
   uint8_t  frame[7 + 260];
   uint16_t tid = ++cnP->transaction;
 
@@ -673,21 +710,26 @@ static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int p
   frame[6] = (uint8_t) unit;
   memcpy(&frame[7], pdu, pduLen);
 
-  if (send(cnP->sock, frame, 7 + pduLen, MSG_NOSIGNAL) != 7 + pduLen)
+  while (true)
   {
-    disconnect(cnP);
-    return "unreachable";
-  }
+    if (connectServer(cnP) == false)
+      return "unreachable";
 
-  uint8_t header[7];
-  if (recvAll(cnP, header, 7) == false)
-  {
+    bool sent = (send(cnP->sock, frame, 7 + pduLen, MSG_NOSIGNAL) == 7 + pduLen);
+
+    if ((sent == true) && (recvAll(cnP, header, 7) == true))
+      break;
+
+    bool gone = (errno != EAGAIN) && (errno != EWOULDBLOCK);
+
     disconnect(cnP);
-    return "timeout";
+    if ((old == false) || (gone == false))
+      return (sent == true) ? "timeout" : "unreachable";
+    old = false;
   }
 
   int len = (header[4] << 8) | header[5];
-  if ((((header[0] << 8) | header[1]) != tid) || (len < 2) || (len > 254))
+  if ((((header[0] << 8) | header[1]) != tid) || (header[2] != 0) || (header[3] != 0) || (len < 2) || (len > 254))
   {
     disconnect(cnP);
     return "badResponse";
@@ -701,7 +743,7 @@ static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int p
 
   *respLenP = len - 1;
 
-  if (resp[0] == (pdu[0] | 0x80))
+  if ((resp[0] == (pdu[0] | 0x80)) && (len >= 3))
     return (resp[1] < sizeof(exceptionName) / sizeof(exceptionName[0])) ? exceptionName[resp[1]] : "exception";
 
   if (resp[0] != pdu[0])
@@ -718,6 +760,8 @@ static const char* transact(ModbusConn* cnP, int unit, const uint8_t* pdu, int p
 // -----------------------------------------------------------------------------
 //
 // pointRead - poll one point: "ok" and the value as JSON, or the reason it could not be read
+//
+// A float register can hold what JSON has no number for (NaN: many devices say "no sensor" with it): "notANumber"
 //
 static const char* pointRead(ModbusConn* cnP, ModbusPoint* pP, double* valueP, char* json, int jsonSize)
 {
@@ -737,30 +781,26 @@ static const char* pointRead(ModbusConn* cnP, ModbusPoint* pP, double* valueP, c
   if (strcmp(status, "ok") != 0)
     return status;
 
-  uint8_t bytes[8];
   if ((pP->table == MbCoil) || (pP->table == MbDiscrete))
   {
     if ((respLen < 3) || (resp[1] < 1))
       return "badResponse";
-    bytes[0] = resp[2] & 1;
+
+    *valueP = resp[2] & 1;
+    snprintf(json, jsonSize, "%s", (*valueP != 0) ? "true" : "false");
   }
   else
   {
     if ((respLen < 2 + count * 2) || (resp[1] != count * 2))
       return "badResponse";
+
+    uint8_t bytes[8];
     wordsToBytes(&resp[2], count, pP->order, bytes);
-  }
+    *valueP = decode(bytes, pP->type) * pP->scale + pP->offset;
 
-  double raw = decode(bytes, pP->type);
+    if (isfinite(*valueP) == 0)
+      return "notANumber";
 
-  if (pP->type == MbBool)
-  {
-    *valueP = raw;
-    snprintf(json, jsonSize, "%s", (raw != 0) ? "true" : "false");
-  }
-  else
-  {
-    *valueP = raw * pP->scale + pP->offset;
     snprintf(json, jsonSize, "%.15g", *valueP);
   }
 
@@ -779,7 +819,7 @@ static const char* pointRead(ModbusConn* cnP, ModbusPoint* pP, double* valueP, c
 typedef struct Upcall
 {
   bool  send;
-  char  endpoint[512];
+  char  endpoint[MODBUS_ENDPOINT_SIZE];
   char  json[64];
   char  meta[96];                                     // empty: sampleIn, else sampleMetaIn
 } Upcall;
@@ -865,16 +905,21 @@ static void upcall(ModbusConn* cnP, const Upcall* upP)
 //
 // ioLoop - the Bridge's one thread: queued writes first, then whatever polls are due
 //
+// Stopped (running false) between two requests: with a device that does not answer, each of them takes the timeout.
+//
 static void* ioLoop(void* vP)
 {
   ModbusConn* cnP = (ModbusConn*) vP;
+
+  pthread_mutex_lock(&cnP->startMtx);                 // the one before this has ended
+  pthread_mutex_unlock(&cnP->startMtx);
 
   while (cnP->running == true)
   {
     //
     // Writes - the client is waiting for its value to reach the device, a poll can wait
     //
-    while (true)
+    while (cnP->running == true)
     {
       pthread_mutex_lock(&cnP->mtx);
       ModbusWrite* wP = cnP->writeHead;
@@ -905,9 +950,9 @@ static void* ioLoop(void* vP)
     // unit into one read is the next step - see doc/modbus-bridge.md § 2.2)
     //
     int64_t now      = nowMs();
-    int64_t nextDue  = now + 50;
+    int64_t nextDue  = now + 50;                      // writes are picked up within 50 ms
 
-    for (int ix = 0; ix < MODBUS_POINTS_MAX; ix++)
+    for (int ix = 0; (ix < MODBUS_POINTS_MAX) && (cnP->running == true); ix++)
     {
       pthread_mutex_lock(&cnP->mtx);
       bool due = cnP->points[ix].inUse && (cnP->points[ix].pollMs > 0) && (cnP->points[ix].dueMs <= now);
@@ -939,8 +984,6 @@ static void* ioLoop(void* vP)
     }
 
     int64_t sleepMs = nextDue - nowMs();
-    if (sleepMs > 50)
-      sleepMs = 50;                                    // writes are picked up within 50 ms
     if (sleepMs > 0)
     {
       struct timespec ts = { 0, sleepMs * 1000000 };
@@ -1172,8 +1215,14 @@ static int connChannelAdd(ModbusConn* cnP, const char* endpoint, BridgeChannelKi
     return BRIDGE_BAD_INPUT;
   }
 
-  const char* why = "the channelInfo";
-  if (pointInfo(info, &point, &why) == false)
+  const char* why = "the array of {key, value}";
+  int         r   = pointInfo(info, &point, &why);
+  if (r == BRIDGE_ERR)
+  {
+    COR_E("modbus '%s': '%s': out of memory", cnP->alias, endpoint);
+    return BRIDGE_ERR;
+  }
+  if (r != BRIDGE_OK)
   {
     COR_E("modbus '%s': '%s': %s in its channelInfo does not fit (keys: type, order, scale, offset, poll, deadband)", cnP->alias, endpoint, why);
     return BRIDGE_BAD_INPUT;
@@ -1275,18 +1324,12 @@ static int connPublish(ModbusConn* cnP, const char* endpoint, const char* json)
   while ((*json == ' ') || (*json == '\t') || (*json == '\n') || (*json == '\r'))
     ++json;
 
-  double v;
-  if (strncmp(json, "true", 4) == 0)
-    v = 1;
-  else if (strncmp(json, "false", 5) == 0)
-    v = 0;
-  else
-  {
-    char* end;
-    v = strtod(json, &end);
-    if (end == json)
-      return BRIDGE_BAD_INPUT;
-  }
+  bool   isBool = (strncmp(json, "true", 4) == 0) || (strncmp(json, "false", 5) == 0);
+  char*  end;
+  double v      = strtod(json, &end);
+
+  if ((point.table == MbCoil) ? (isBool == false) : (end == json))
+    return BRIDGE_BAD_INPUT;
 
   ModbusWrite* wP = (ModbusWrite*) calloc(1, sizeof(ModbusWrite));
   if (wP == NULL)
@@ -1299,14 +1342,14 @@ static int connPublish(ModbusConn* cnP, const char* endpoint, const char* json)
     wP->pdu[0] = 5;                                    // write single coil: FF00 = on, 0000 = off
     wP->pdu[1] = point.address >> 8;
     wP->pdu[2] = point.address & 0xFF;
-    wP->pdu[3] = (v != 0) ? 0xFF : 0x00;
+    wP->pdu[3] = (*json == 't') ? 0xFF : 0x00;
     wP->pdu[4] = 0x00;
     wP->pduLen = 5;
   }
   else
   {
     uint8_t bytes[8];
-    if (encode((point.type == MbBool) ? v : (v - point.offset) / point.scale, point.type, bytes) == false)
+    if (encode((v - point.offset) / point.scale, point.type, bytes) == false)
     {
       free(wP);
       return BRIDGE_BAD_INPUT;
@@ -1456,12 +1499,14 @@ static int modbusBridgeAdd(const char* alias, const char* configJson, void** ins
   cnP->server = server;
   cnP->sock   = -1;
   pthread_mutex_init(&cnP->mtx, NULL);
+  pthread_mutex_init(&cnP->startMtx, NULL);
 
   int r = connStart(cnP, errBuf, errBufLen);
 
   if (r != BRIDGE_OK)
   {
     pthread_mutex_destroy(&cnP->mtx);
+    pthread_mutex_destroy(&cnP->startMtx);
     free(cnP->alias);
     free(cnP);
     return r;
@@ -1489,10 +1534,27 @@ static int modbusBridgeUpdate(void* instanceP, const char* configJson, char* err
   if (optionsServer(configJson, &server, errBuf, errBufLen) == false)
     return BRIDGE_BAD_INPUT;
 
-  connStop(cnP);
-  cnP->server = server;
+  //
+  // The new thread first - it waits for startMtx: if it cannot be had, the Bridge goes on as it is, Channels and all
+  //
+  pthread_t ioThread;
 
-  return connStart(cnP, errBuf, errBufLen);
+  pthread_mutex_lock(&cnP->startMtx);
+
+  if (pthread_create(&ioThread, NULL, ioLoop, cnP) != 0)
+  {
+    pthread_mutex_unlock(&cnP->startMtx);
+    snprintf(errBuf, errBufLen, "cannot start the I/O thread");
+    return BRIDGE_ERR;
+  }
+
+  connStop(cnP);
+  cnP->server   = server;
+  cnP->ioThread = ioThread;
+  cnP->running  = true;
+  pthread_mutex_unlock(&cnP->startMtx);
+
+  return BRIDGE_OK;
 }
 
 
@@ -1507,6 +1569,7 @@ static void modbusBridgeDel(void* instanceP)
 
   connStop(cnP);
   pthread_mutex_destroy(&cnP->mtx);
+  pthread_mutex_destroy(&cnP->startMtx);
   free(cnP->alias);
   free(cnP);
 }

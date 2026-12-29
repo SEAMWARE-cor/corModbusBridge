@@ -6,9 +6,7 @@ writes out.
 
 The user documentation - configuration, Channels, `channelInfo`, what is and is
 not supported - is coraine's
-[doc/modbus-bridge.md](https://github.com/SEAMWARE/coraine/blob/main/doc/modbus-bridge.md),
-and its functional test (`bridge_modbus.test`, with the `ftModbus.py` simulator)
-lives in coraine as well: a bridge is tested through the broker that loads it.
+[doc/modbus-bridge.md](https://github.com/SEAMWARE/coraine/blob/main/doc/modbus-bridge.md).
 
 **A demo** - an OpenPLC water tank, read and controlled over NGSI-LD - is in [DEMO.md](DEMO.md).
 
@@ -46,3 +44,24 @@ No dependency beyond libc: Modbus TCP is a socket and a seven-byte header.
 
 The sibling cor repos are expected beside this one (`COR_LIBS ?= ..`); the
 corLibs umbrella clones and builds it with the rest.
+
+## Testing
+
+    make unit            # the unit tests: no broker, no device - test/unitTests/
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin, and a device
+    make coverage        # both, and the lines that they ran
+
+The unit tests register and drive the plugin as the broker does, with corBridge's
+`bridgeTestBroker` on the broker's side and `fakeDevice.c` in the network's place: a
+device that answers as the Modbus specification says, or in one of the wrong ways it
+has. Together with the functional tests they reach every line; keep it so.
+
+The functional tests (`test/funcTests/cases/*.test`, run by corTest) start `coraine`
+from `PATH` on port 19153 with ramDB - no database server - and `tools/modbusDevice.py`,
+a Modbus TCP device in plain Python, on 19154 (it is told what to hold and how to
+behave on 19254). `MODBUS_BROKER`, `MODBUS_PORT`, `MODBUS_DEVICE_PORT`,
+`MODBUS_CONTROL_PORT` and `MODBUS_TEST_DIR` override; the logs are in
+`/tmp/modbus-bridge-test`. coraine's own suite has a test of this bridge too
+(`bridge_modbus.test`).

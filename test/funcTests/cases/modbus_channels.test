@@ -1,0 +1,172 @@
+#
+# FILE            modbus_channels.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Channels of the configuration file: registers and coils of a device polled into attributes, attributes written to it, and what the
+# device's failures look like. 16812 0 is 21.5 as a float32, 16816 0 is 22 (IEEE 754).
+#
+--NAME--
+Channels - registers in, attributes out, failures as modbusStatus
+
+--TAGS--
+modbus channels
+
+--INIT--
+deviceStop
+brokerStop
+rm -rf "${MODBUS_TEST_DIR:?}"
+mkdir -p "$MODBUS_TEST_DIR"
+deviceStart
+deviceSet holding 0 16812 0
+deviceSet input   9 615
+deviceSet coil    3 1
+cat > $MODBUS_TEST_DIR/bridges.json <<J
+{ "modbus": { "server": { "host": "127.0.0.1", "port": $MODBUS_DEVICE_PORT, "pollMs": 50, "timeoutMs": 300 },
+              "ngsild": { "topics": {
+                "holding/0":   { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "temperature",
+                                 "channelInfo": [ { "key": "type", "value": "float32" } ] },
+                "input/30010": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level",
+                                 "channelInfo": [ { "key": "scale", "value": "0.1" }, { "key": "offset", "value": "-40" } ] },
+                "holding/20":  { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "setpoint",
+                                 "channelInfo": [ { "key": "scale", "value": "0.1" } ] },
+                "coil/3":      { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "pump" },
+                "holding/30":  { "entityId": "urn:ngsi-ld:Tank:T2", "entityType": "Tank", "attribute": "a",
+                                 "channelInfo": [ { "key": "poll", "value": "1s" } ] },
+                "holding/x":   { "entityId": "urn:ngsi-ld:Tank:T2", "entityType": "Tank", "attribute": "b" } } } } }
+J
+brokerStart
+
+--RUN--
+echo "01. The first poll - two registers as a float32, one scaled, a coil - and the two Channels that are refused"
+echo "==========================================================================================================="
+entityAwait urn:ngsi-ld:Tank:T1 temperature '"temperature": 21.5'
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 21.5'
+entityAwait urn:ngsi-ld:Tank:T1 pump '"pump": true'
+entityAwait urn:ngsi-ld:Tank:T1 setpoint '"setpoint": 0'
+entityGet urn:ngsi-ld:Tank:T1 temperature,level,pump,setpoint keyValues
+channels
+echo
+echo
+
+
+echo "02. The register changes - the attribute follows"
+echo "================================================"
+deviceSet holding 0 16816 0
+entityAwait urn:ngsi-ld:Tank:T1 temperature '"temperature": 22'
+entityGet urn:ngsi-ld:Tank:T1 temperature keyValues
+echo
+echo
+
+
+echo "03. Written: 21.3 is 213 tenths, false a coil off, 22.5 two registers"
+echo "====================================================================="
+attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 21.3}'
+deviceAwait holding 20 '[213]'
+attrPatch urn:ngsi-ld:Tank:T1 pump '{"value": false}'
+deviceAwait coil 3 '[0]'
+attrPatch urn:ngsi-ld:Tank:T1 temperature '{"value": 22.5}'
+deviceAwait holding 0 '[16820, 0]'
+echo
+echo
+
+
+echo "04. The device closes the connection after each answer - nobody sees it, and a write arrives"
+echo "============================================================================================"
+deviceMode closing
+deviceSet holding 0 16812 0
+entityAwait urn:ngsi-ld:Tank:T1 temperature '"temperature": 21.5'
+attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 30}'
+deviceAwait holding 20 '[300]'
+deviceSet holding 0 16816 0
+entityAwait urn:ngsi-ld:Tank:T1 temperature '"temperature": 22'
+curl -s "localhost:$MODBUS_PORT/ngsi-ld/v1/entities/urn:ngsi-ld:Tank:T1?attrs=temperature" | grep -c modbusStatus
+echo
+echo
+
+
+echo "05. The device does not answer, refuses, and answers again - the last value stays"
+echo "================================================================================="
+deviceMode silent
+statusAwait temperature timeout
+deviceMode exception 2
+statusAwait temperature illegalAddress
+deviceMode normal
+statusAwait temperature ok
+echo
+echo
+
+
+echo "06. Registers that hold no number (32704 0, a NaN) - said as such, and the value after it comes in"
+echo "=================================================================================================="
+deviceSet holding 0 32704 0
+statusAwait temperature notANumber
+deviceSet holding 0 16812 0
+statusAwait temperature ok
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+deviceStop
+
+--EXPECT--
+01. The first poll - two registers as a float32, one scaled, a coil - and the two Channels that are refused
+===========================================================================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "level": 21.5,
+  "pump": true,
+  "setpoint": 0,
+  "temperature": 21.5,
+  "type": "Tank"
+}
+coil/3 available samplesIn=1 samplesOut=0
+holding/0 available samplesIn=1 samplesOut=0
+holding/20 available samplesIn=1 samplesOut=0
+holding/30 dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+holding/x dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+input/30010 available samplesIn=1 samplesOut=0
+
+
+02. The register changes - the attribute follows
+================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "temperature": 22,
+  "type": "Tank"
+}
+
+
+03. Written: 21.3 is 213 tenths, false a coil off, 22.5 two registers
+=====================================================================
+204
+holding/20: [213]
+204
+coil/3: [0]
+204
+holding/0: [16820, 0]
+
+
+04. The device closes the connection after each answer - nobody sees it, and a write arrives
+============================================================================================
+204
+holding/20: [300]
+0
+
+
+05. The device does not answer, refuses, and answers again - the last value stays
+=================================================================================
+timeout 22
+illegalAddress 22
+ok 22
+
+
+06. Registers that hold no number (32704 0, a NaN) - said as such, and the value after it comes in
+==================================================================================================
+notANumber 22
+ok 21.5
+
+
